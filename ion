@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""ION Quickstart. Run ./ion help"""
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+GEN = ROOT / ".generated"
+INBOX = GEN / "inbox"
+# Shared testnet test identities are read from this exact ion-onix commit,
+# so this repository holds no keys.
+DEFAULTS_URL = ("https://raw.githubusercontent.com/indonesiaopennetwork/ion-onix/"
+                "7c5aafa402a56684012e7fa94251884688b3b7e2/testnet/settings.env")
+ID_KEYS = [f"{s}_{k}" for s in ("BAP", "BPP")
+           for k in ("SUBSCRIBER_ID", "KEY_ID", "PUBLIC_KEY", "PRIVATE_KEY")]
+SERVICES = ["reverse-proxy", "redis", "onix-bap", "onix-bpp", "inbox", "sandbox-bpp", "logs"]
+DEFAULT_BUYER = "http://inbox:3001/api/bap-webhook"
+DEFAULT_SELLER = "http://sandbox-bpp:3002/api/webhook"
+
+
+class Problem(Exception):
+    pass
+
+
+def read_env(path):
+    values = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+    return values
+
+
+def settings():
+    shared = read_env(ROOT / "settings.env")
+    local = {k: v for k, v in read_env(ROOT / "settings.local.env").items() if v}
+    values = {}
+    if not all(k in local for k in ID_KEYS):
+        cache = GEN / "defaults.env"
+        if not cache.exists():
+            GEN.mkdir(exist_ok=True)
+            try:
+                with urllib.request.urlopen(DEFAULTS_URL, timeout=30) as r:
+                    cache.write_bytes(r.read())
+            except urllib.error.URLError as e:
+                raise Problem(f"Could not download the shared test identities from GitHub: {e}")
+        values = {k: v for k, v in read_env(cache).items() if k in ID_KEYS}
+    values.update(shared)
+    values.update(local)
+    for side in ("BAP", "BPP"):
+        own = [k for k in ID_KEYS if k.startswith(side) and k in local]
+        if own and len(own) != 4:
+            raise Problem(f"settings.local.env sets only some {side} values. Set all four or none.")
+    missing = [k for k in ID_KEYS if not values.get(k)]
+    if missing:
+        raise Problem("Missing settings: " + ", ".join(missing))
+    if values.get("ION_RELEASE") not in ("release1", "release2"):
+        raise Problem("ION_RELEASE must be release1 or release2")
+    return values
+
+
+def render(values):
+    out = GEN / "config"
+    out.mkdir(parents=True, exist_ok=True)
+    for sub in ("inbox", "schemas", "data/beckn"):
+        (GEN / sub).mkdir(parents=True, exist_ok=True)
+        os.chmod(GEN / sub, 0o777)  # containers may run as another user
+    for template in sorted((ROOT / "templates").iterdir()):
+        text = template.read_text()
+        text = re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: values.get(m.group(1), m.group(0)), text)
+        text = text.replace("/release1/", f"/{values['ION_RELEASE']}/")
+        left = re.findall(r"\{\{[A-Z_]+\}\}", text)
+        if left:
+            raise Problem(f"{template.name}: no value for {', '.join(sorted(set(left)))}")
+        (out / template.name).write_text(text)
+
+
+def compose(*args, capture=False):
+    return subprocess.run(["docker", "compose", "-f", str(ROOT / "compose.yaml"), *args],
+                          capture_output=capture, text=True)
+
+
+def docker_ready(wait=60):
+    if not shutil.which("docker"):
+        raise Problem("Docker is not installed. In Codespaces, rebuild the container.")
+    for _ in range(wait):
+        if subprocess.run(["docker", "info"], capture_output=True).returncode == 0:
+            return
+        time.sleep(1)
+    raise Problem("Docker is not running.")
+
+
+def cmd_start():
+    render(settings())
+    docker_ready()
+    # --force-recreate so changed config files are picked up
+    if compose("up", "-d", "--force-recreate", "--remove-orphans").returncode:
+        raise Problem("Docker Compose could not start the services. See the messages above.")
+    print("\nStarted. Next:  ./ion check   then   ./ion buyer   or   ./ion seller")
+
+
+def cmd_stop():
+    compose("down")
+
+
+def cmd_reset():
+    compose("down", "--remove-orphans")
+    shutil.rmtree(GEN, ignore_errors=True)
+    print("Removed generated files. Run ./ion start")
+
+
+# What each side sends, in the order of a normal order. name -> what it is
+BUYER = {
+    "select": "choose items, get the price",
+    "init": "give delivery and billing details",
+    "confirm": "place the order",
+    "status": "ask where the order is",
+    "track": "ask for live tracking",
+    "update_preview": "see what a change would do",
+    "update": "change the order",
+    "cancel_preview": "see cancellation terms",
+    "cancel": "cancel the order",
+    "cancel_partial": "cancel part of the order",
+    "rate": "rate the order",
+    "support_OPENED": "raise a support ticket",
+    "support_RESOLUTION_DECIDED": "answer a proposed resolution",
+    "reconcile": "settle the money",
+}
+SELLER = {
+    "publish": "publish your catalog",
+    "on_select": "send the price",
+    "on_init": "send order terms",
+    "on_confirm": "accept the order",
+    "on_status_PACKED": "order packed",
+    "on_status_DISPATCHED": "order dispatched",
+    "on_status_OUT_FOR_DELIVERY": "out for delivery",
+    "on_status_DELIVERED": "delivered",
+    "on_track": "send tracking link",
+    "on_update_preview": "answer a change preview",
+    "on_update": "confirm a change",
+    "on_update_seller_cancellation": "you cancel items",
+    "on_cancel_preview": "send cancellation terms",
+    "on_cancel": "confirm cancellation",
+    "on_cancel_partial": "confirm part cancellation",
+    "on_cancel_rejected": "refuse a cancellation",
+    "on_rate": "acknowledge a rating",
+    "on_support_ACKNOWLEDGED": "ticket received",
+    "on_support_RESOLUTION_PROPOSED": "propose a resolution",
+    "on_support_ACTION_COMPLETED": "action done",
+    "on_support_RESOLVED": "ticket closed",
+    "on_reconcile": "answer settlement",
+}
+HAPPY_PATH = ["select", "init", "confirm", "status"]
+
+
+def requests_for(release, side):
+    """Example request bodies for one side, by name."""
+    path = ROOT / "postman" / f"ION{side}AppStarter.postman_collection.json"
+
+    def child(node, name):
+        return next((i for i in node.get("item", []) if i["name"] == name), {})
+
+    trade = child(child(json.loads(path.read_text()), release), "trade")
+    storefront = child(child(trade, "patterns"), "storefront")
+    cancellation = child(child(trade, "variants"), "cancellation")
+    if not storefront:
+        raise Problem(f"No {release} storefront requests in {path.name}")
+    found = {}
+    for folder in (cancellation, storefront):  # storefront wins on duplicate names
+        for i in folder.get("item", []):
+            found[i["name"]] = i["request"]["body"]["raw"]
+    if "publish_catalog" in found:
+        found["publish"] = found.pop("publish_catalog")
+    return found
+
+
+def build(raw, values, transaction_id):
+    base = values["BASE_URL"]
+    words = {
+        "bap_id": values["BAP_SUBSCRIBER_ID"], "bpp_id": values["BPP_SUBSCRIBER_ID"],
+        "bap_uri": f"{base}/bap/receiver", "bpp_uri": f"{base}/bpp/receiver",
+        "base_url": base, "networkId": values["ION_NETWORK_ID"],
+        "transaction_id": transaction_id,
+    }
+
+    def fill(match):
+        name = match.group(1)
+        if name == "$guid":
+            return str(uuid.uuid4())
+        if name == "$isoTimestamp":
+            now = datetime.datetime.now(datetime.timezone.utc)
+            return now.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        if name not in words:
+            raise Problem(f"Request uses {{{{{name}}}}}, which this kit cannot fill in.")
+        return words[name]
+
+    return json.loads(re.sub(r"\{\{([^}]+)\}\}", fill, raw))
+
+
+def post(url, body):
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError) as e:
+        raise Problem(f"Cannot reach {url}: {e}\nIs the kit running? Try ./ion check")
+
+
+def wait_reply(action, transaction_id, since, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        for f in sorted(INBOX.glob(f"*_{action}.json")):
+            if int(f.name.split("_", 1)[0]) < since:
+                continue
+            try:
+                context = json.loads(f.read_text()).get("context", {})
+            except (ValueError, OSError):
+                continue
+            if context.get("transactionId") == transaction_id:
+                return f
+        time.sleep(0.5)
+    return None
+
+
+def refused(status, text):
+    return status != 200 or re.search(r'"status"\s*:\s*"(NACK|FAILED|REJECTED)"', text, re.I)
+
+
+def publish(body):
+    status, text = post("http://localhost:8082/catalog/publish", body)
+    if refused(status, text):
+        print(f"   publish failed (HTTP {status}):\n   {text[:1500]}")
+        return False
+    print(f"   published: {text[:600]}")
+    files = [p for p in (GEN / "data" / "beckn").rglob("*") if p.is_file()]
+    print(f"   {len(files)} catalog files are in .generated/data/beckn/")
+    return True
+
+
+def send(role, name, values, transaction_id, timeout=30):
+    steps = BUYER if role == "buyer" else SELLER
+    if name not in steps:
+        raise Problem(f"'{name}' is not a {role} step. Run ./ion {role} to see them.")
+    examples = requests_for(values["ION_RELEASE"], role.title())
+    if name not in examples:
+        raise Problem(f"There is no {values['ION_RELEASE']} example for '{name}'.")
+    body = build(examples[name], values, transaction_id)
+    wire = body["context"]["action"]
+    print(f"\n-> {role} sends {name}")
+    if name == "publish":
+        return publish(body)
+    since = time.time_ns()
+    port = "8081/bap" if role == "buyer" else "8082/bpp"
+    status, text = post(f"http://localhost:{port}/caller/{wire}", body)
+    if refused(status, text):
+        print(f"   ONIX refused it (HTTP {status}):\n   {text[:1500]}")
+        return False
+    print("   accepted (ACK)")
+    # what arrives next, and at whose app
+    expected = f"on_{wire}" if role == "buyer" else wire
+    if values["BUYER_APP_URL"] != DEFAULT_BUYER:
+        print(f"   {expected} will arrive at your buyer app: {values['BUYER_APP_URL']}")
+        return True
+    if role == "buyer" and values["SELLER_APP_URL"] != DEFAULT_SELLER:
+        print(f"   {name} was delivered to your seller app. Its {expected} shows below.")
+    reply = wait_reply(expected, transaction_id, since, timeout)
+    if not reply:
+        print(f"<- no {expected} within {timeout}s. Run ./ion check")
+        return False
+    print(f"<- buyer receives {expected}: {reply.relative_to(ROOT)}")
+    message = json.loads(reply.read_text())
+    if message.get("error") and not name.endswith("_rejected"):
+        print("   the reply carries an error:", json.dumps(message["error"])[:800])
+        return False
+    return True
+
+
+def state(new=False):
+    path = GEN / "state.json"
+    if not new and path.exists():
+        return json.loads(path.read_text())["transaction_id"]
+    value = str(uuid.uuid4())
+    GEN.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"transaction_id": value}))
+    return value
+
+
+def show_steps(role):
+    steps = BUYER if role == "buyer" else SELLER
+    print(f"{role.title()} app steps, in order:\n")
+    for name, meaning in steps.items():
+        print(f"  ./ion {role} {name:<32} {meaning}")
+    if role == "buyer":
+        print("\n  ./ion buyer all   runs select, init, confirm, status")
+
+
+def cmd_role(role, name=None):
+    if not name:
+        show_steps(role)
+        return
+    values = settings()
+    names = HAPPY_PATH if (role, name) == ("buyer", "all") else [name]
+    transaction_id = state(new=names[0] == "select")
+    for step in names:
+        if not send(role, step, values, transaction_id):
+            sys.exit(1)
+
+
+def cmd_buyer(name=None):
+    cmd_role("buyer", name)
+
+
+def cmd_seller(name=None):
+    cmd_role("seller", name)
+
+
+def cmd_test():
+    """Try every step of both sides once. Needs the built-in stand-in apps."""
+    values, transaction_id = settings(), state(new=True)
+    if (values["BUYER_APP_URL"], values["SELLER_APP_URL"]) != (DEFAULT_BUYER, DEFAULT_SELLER):
+        raise Problem("./ion test uses the stand-in apps. Restore the default app URLs in settings.env.")
+    plan = ([("seller", "publish")] + [("buyer", n) for n in BUYER]
+            + [("seller", n) for n in SELLER if n != "publish"])
+    results = []
+    for role, name in plan:
+        try:
+            ok = send(role, name, values, transaction_id, timeout=15)
+        except Problem as e:
+            print(f"Problem: {e}")
+            ok = False
+        results.append(("PASS" if ok else "FAIL", role, name))
+    report = "\n".join(f"{r:<5} {role:<7} {name}" for r, role, name in results)
+    failed = sum(r == "FAIL" for r, _, _ in results)
+    report += f"\n\n{len(results) - failed} passed, {failed} failed"
+    (GEN / "report.txt").write_text(report + "\n")
+    print("\n" + report)
+    sys.exit(1 if failed else 0)
+
+
+HINTS = [
+    (r"signature|unauthori[sz]ed|verif", "Signature check failed: the key, key ID and subscriber ID must match the registry entry."),
+    (r"not found in registry|registry.*(error|fail)|lookup.*fail", "Registry lookup failed: check the subscriber ID and key ID, and your internet connection."),
+    (r"schema|validation", "A message failed validation: compare it with the examples for your ION_RELEASE."),
+    (r"connection refused|no such host|dial tcp", "ONIX cannot reach an address: check the app URLs in settings.env."),
+]
+
+
+def cmd_check():
+    failed = []
+
+    def report(ok, label, advice=""):
+        print(f"{'OK  ' if ok else 'FAIL'} {label}")
+        if not ok:
+            failed.append(label)
+            if advice:
+                print(f"     {advice}")
+
+    values = settings()
+    render(values)
+    report(True, f"settings complete ({values['ION_RELEASE']}, {values['ION_NETWORK_ID']})")
+    docker_ready(wait=5)
+    running = set(compose("ps", "--services", "--status", "running", capture=True).stdout.split())
+    for service in SERVICES:
+        report(service in running, f"service {service}", f"Run ./ion start, then ./ion logs {service}")
+    schema = (f"https://schema.ion.id/{values['ION_RELEASE']}/schema/core/api/v2.0.0/ion-beckn.yaml")
+    try:
+        urllib.request.urlopen(urllib.request.Request(schema, headers={"User-Agent": "ion-quickstart"}), timeout=30).close()
+        report(True, "ION schema reachable")
+    except (urllib.error.URLError, OSError) as e:
+        report(False, "ION schema reachable", f"{schema}: {e}")
+    for name in ("BUYER_APP_URL", "SELLER_APP_URL"):
+        url = urllib.parse.urlparse(values[name])
+        if url.hostname in (None, "inbox", "sandbox-bpp") or "inbox" not in running:
+            continue
+        probe = f"import socket;socket.create_connection(({url.hostname!r},{url.port or 80}),5)"
+        ok = compose("exec", "-T", "inbox", "python", "-c", probe, capture=True).returncode == 0
+        report(ok, f"{name} reachable from the kit",
+               "Is your app running and listening on 0.0.0.0 (not 127.0.0.1)?")
+    logs = compose("logs", "--since", "10m", "--no-color", "onix-bap", "onix-bpp", capture=True).stdout
+    errors = [l for l in logs.splitlines() if re.search(r'"level":"(error|fatal)"|\bERR\b', l)]
+    if errors:
+        print(f"\n{len(errors)} error lines from ONIX in the last 10 minutes. Likely causes:")
+        for pattern, hint in HINTS:
+            if any(re.search(pattern, l, re.I) for l in errors):
+                print("  -", hint)
+        print("Last one:", errors[-1][:600])
+    print("\nAll checks passed." if not failed else f"\n{len(failed)} check(s) failed.")
+    sys.exit(1 if failed else 0)
+
+
+def cmd_logs(*services):
+    compose("logs", "--tail", "100", "-f", *services)
+
+
+def cmd_help():
+    print("""Which app are you building?
+
+  ./ion buyer      steps for a buyer app
+  ./ion seller     steps for a seller app
+
+  ./ion check      something wrong? start here
+  ./ion start      restart after changing settings
+
+  Also: ./ion test (try every step), logs, stop, reset""")
+
+
+def main(argv):
+    commands = {"start": cmd_start, "stop": cmd_stop, "reset": cmd_reset, "check": cmd_check,
+                "buyer": cmd_buyer, "seller": cmd_seller, "test": cmd_test, "logs": cmd_logs,
+                "help": cmd_help}
+    name, args = (argv[0], argv[1:]) if argv else ("help", [])
+    if name not in commands:
+        cmd_help()
+        sys.exit(2)
+    try:
+        commands[name](*args)
+    except Problem as e:
+        print(f"Problem: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

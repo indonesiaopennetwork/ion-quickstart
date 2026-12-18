@@ -1,0 +1,4 @@
+.generated/
+settings.local.env
+.env
+__pycache__/

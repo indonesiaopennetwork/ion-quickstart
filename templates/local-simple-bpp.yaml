@@ -1,0 +1,220 @@
+appName: "ion-dc-bpp-onix"
+log:
+  level: debug
+  destinations:
+    - type: stdout
+  contextKeys:
+    - transaction_id
+    - message_id
+    - subscriber_id
+    - module_id
+http:
+  port: 8082
+  timeout:
+    read: 30
+    write: 30
+    idle: 30
+pluginManager:
+  root: ./plugins
+modules:
+  - name: bppTxnReceiver
+    path: /bpp/receiver/
+    handler:
+      type: std
+      role: bpp
+      httpClientConfig:
+        maxIdleConns: 1000
+        maxIdleConnsPerHost: 200
+        idleConnTimeout: 300s
+        responseHeaderTimeout: 30s
+      plugins:
+        registry:
+          id: dediregistry
+          config:
+            allowedNetworkIDs: "{{ION_NETWORK_ID}}"
+            timeout: 10
+            retry_max: 3
+            retry_wait_min: 100ms
+            retry_wait_max: 500ms
+        keyManager:
+          id: simplekeymanager
+          config:
+            subscriberId: {{BPP_SUBSCRIBER_ID}}
+            keyId: {{BPP_KEY_ID}}
+            signingPrivateKey: {{BPP_PRIVATE_KEY}}
+            signingPublicKey: {{BPP_PUBLIC_KEY}}
+            encrPrivateKey: {{BPP_PRIVATE_KEY}}
+            encrPublicKey: {{BPP_PUBLIC_KEY}}
+        schemaValidator:
+          id: schemav2validator
+          config:
+            type: url
+            location: https://schema.ion.id/release1/schema/core/api/v2.0.0/ion-beckn.yaml
+            auxiliaryTypes: "url"
+            auxiliaryLocations: "https://schema.ion.id/release1/schema/core/api/v2.0.0/ion-additional.yaml"
+            cacheTTL: "3600"
+            extendedSchema_enabled: "false"
+            extendedSchema_cacheTTL: "86400"
+            extendedSchema_maxCacheSize: "100"
+            extendedSchema_downloadTimeout: "120"
+            extendedSchema_allowedDomains: "raw.githubusercontent.com,schema.beckn.io,schema.ion.id"
+        cache:
+          id: cache
+          config:
+            addr: redis:6379
+        signValidator:
+          id: signvalidator
+        router:
+          id: router
+          config:
+            routingConfig: ./config/local-simple-routing-BPPReceiver.yaml
+      steps:
+        - validateSign
+        - addRoute
+        - validateSchema
+  
+  - name: bppTxnCaller
+    path: /bpp/caller/
+    handler:
+      type: std
+      role: bpp
+      httpClientConfig:
+        maxIdleConns: 1000
+        maxIdleConnsPerHost: 200
+        idleConnTimeout: 300s
+        responseHeaderTimeout: 30s
+      plugins:
+        registry:
+          id: dediregistry
+          config:
+            allowedNetworkIDs: "{{ION_NETWORK_ID}}"
+            timeout: 10
+            retry_max: 3
+            retry_wait_min: 100ms
+            retry_wait_max: 500ms
+        keyManager:
+          id: simplekeymanager
+          config:
+            subscriberId: {{BPP_SUBSCRIBER_ID}}
+            keyId: {{BPP_KEY_ID}}
+            signingPrivateKey: {{BPP_PRIVATE_KEY}}
+            signingPublicKey: {{BPP_PUBLIC_KEY}}
+            encrPrivateKey: {{BPP_PRIVATE_KEY}}
+            encrPublicKey: {{BPP_PUBLIC_KEY}}
+        schemaValidator:
+          id: schemav2validator
+          config:
+            type: url
+            location: https://schema.ion.id/release1/schema/core/api/v2.0.0/ion-beckn.yaml
+            auxiliaryTypes: "url"
+            auxiliaryLocations: "https://schema.ion.id/release1/schema/core/api/v2.0.0/ion-additional.yaml"
+            cacheTTL: "3600"
+            extendedSchema_enabled: "true"
+            extendedSchema_cacheTTL: "86400"
+            extendedSchema_maxCacheSize: "100"
+            extendedSchema_downloadTimeout: "120"
+            extendedSchema_allowedDomains: "raw.githubusercontent.com,schema.beckn.io,schema.ion.id"
+        cache:
+          id: cache
+          config:
+            addr: redis:6379
+        router:
+          id: router
+          config:
+            routingConfig: ./config/local-simple-routing-BPPCaller.yaml
+        signer:
+          id: signer
+        middleware:
+          - id: reqpreprocessor
+            config:
+              uuidKeys: transaction_id,message_id
+              role: bpp          
+      steps:
+        - addRoute
+        - sign
+        - validateSchema
+
+  # ─────────────────────────────────────────────────────────────────
+  # catalog/publish — DS-internal trigger for the catalog-publisher
+  # plugin. Unsigned, same-operator call (not a network-facing Beckn
+  # action): no validateSign/addRoute/signAck. Given one or more plain
+  # Beckn Catalog objects, it diffs against what was last published
+  # (baseline vs. incremental change file), signs the result, and
+  # writes it under outputRoot. Public catalogs only in this phase.
+  # Listens at: http://localhost:8082/catalog/publish
+  # See beckn-onix's pkg/plugin/implementation/catalogpublisher/README.md
+  # ─────────────────────────────────────────────────────────────────
+  - name: catalogPublish
+    path: /catalog/publish
+    handler:
+      type: catalogPublish
+      role: bpp
+      outputRoot: /beckn
+      httpClientConfig:
+        maxIdleConns: 1000
+        maxIdleConnsPerHost: 200
+        idleConnTimeout: 300s
+        responseHeaderTimeout: 30s
+      plugins:
+        # registry+cache exist only to satisfy keyManager's constructor
+        # (KeyManagerProvider.New always requires a RegistryLookup); the
+        # publisher itself never calls either.
+        registry:
+          id: dediregistry
+          config:
+            timeout: 10
+            retry_max: 3
+            retry_wait_min: 100ms
+            retry_wait_max: 500ms
+        cache:
+          id: cache
+          config:
+            addr: redis:6379
+        keyManager:
+          id: simplekeymanager
+          config:
+            subscriberId: {{BPP_SUBSCRIBER_ID}}
+            keyId: {{BPP_KEY_ID}}
+            signingPrivateKey: {{BPP_PRIVATE_KEY}}
+            signingPublicKey: {{BPP_PUBLIC_KEY}}
+            encrPrivateKey: {{BPP_PRIVATE_KEY}}
+            encrPublicKey: {{BPP_PUBLIC_KEY}}
+        catalogBlobStore:
+          id: localcatalogblobstore
+          config:
+            root: /beckn
+        catalogPublisher:
+          id: catalogpublisher
+          config:
+            # subscriberId derives from keyManager.config.subscriberId above.
+            nextUpdateIn: "336h"
+            # Public URL prefix outputRoot is served under (beckn-router's
+            # ngrok tunnel, /beckn/* route in install/Caddyfile). Update if
+            # your ngrok domain changes.
+            catalogBaseURL: "{{BASE_URL}}/beckn"
+            # Read-only, warn-only: checks whether this node's DeDi registry
+            # record links this catalog index via meta.catalog_index_urls.
+            checkCatalogIndexLink: "true"
+            # Both default to "true" already if omitted -- set explicitly
+            # here for visibility. publishLatest: maintains a full,
+            # overwritten-in-place "latest" CatalogFile alongside
+            # baseline/changes[] (NFH-014). gzip: serves every catalog
+            # file gzip-compressed, signaled by a .json.gz URL extension
+            # (NFH-014 §10.1) -- digest/signature are always computed
+            # against the decompressed content either way.
+            publishLatest: "true"
+            gzip: "true"
+            # Automatic compaction (NFH-014 §10.1) is off by default (both
+            # 0) -- uncomment either to auto-compact a catalog's baseline
+            # instead of adding another change file, once it already has
+            # this many pending changes, or once their combined size
+            # reaches this fraction of the baseline's own size:
+            # compactionChangeCountThreshold: "20"
+            # compactionSizeRatioThreshold: "0.5"
+        # Validates submitted catalogs before they're published against
+        # catalog/publish's real schema (protocol-specifications-v2 ion-beckn.yaml
+        # via becknConstants). checkPolicy left out -- not needed yet.
+        schemaValidator:
+          id: schemav2validator
+          config:
+            cacheTTL: "3600"        

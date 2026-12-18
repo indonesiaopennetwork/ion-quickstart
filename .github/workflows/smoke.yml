@@ -1,0 +1,28 @@
+# Starts the kit on GitHub and runs one order, so a broken kit is caught before developers see it.
+name: smoke
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2 * * 1"
+permissions:
+  contents: read
+jobs:
+  order:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: chmod +x ion
+      - run: ./ion start
+      - run: sleep 20
+      - run: ./ion check
+      - run: ./ion buyer all
+      - name: Try every step (report only)
+        continue-on-error: true
+        run: ./ion test
+      - if: always()
+        run: cat .generated/report.txt >> "$GITHUB_STEP_SUMMARY" || true
+      - if: failure()
+        run: docker compose logs --no-color --tail 200 onix-bap onix-bpp sandbox-bpp inbox

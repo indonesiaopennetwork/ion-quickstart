@@ -1,0 +1,83 @@
+name: ion-quickstart
+
+x-host: &host
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  reverse-proxy:
+    image: caddy:alpine
+    ports: ["9000:9000"]
+    volumes:
+      - ./.generated/config/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./.generated/data/beckn:/srv/beckn:ro
+    depends_on: [onix-bap, onix-bpp]
+    restart: unless-stopped
+
+  redis:
+    image: redis:alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  onix-bap:
+    <<: *host
+    image: fidedocker/onix-adapter:latest
+    platform: linux/amd64
+    ports: ["8081:8081"]
+    environment:
+      CONFIG_FILE: /app/config/local-simple-bap.yaml
+      REDIS_ADDR: redis:6379
+    volumes:
+      - ./.generated/config:/app/config
+      - ./.generated/schemas:/app/schemas
+    command: ["./server", "--config=/app/config/local-simple-bap.yaml"]
+    depends_on: [redis, inbox]
+    restart: unless-stopped
+
+  onix-bpp:
+    <<: *host
+    image: fidedocker/onix-adapter:latest
+    platform: linux/amd64
+    ports: ["8082:8082"]
+    environment:
+      CONFIG_FILE: /app/config/local-simple-bpp.yaml
+      REDIS_ADDR: redis:6379
+    volumes:
+      - ./.generated/config:/app/config
+      - ./.generated/schemas:/app/schemas
+      - ./.generated/data/beckn:/beckn
+    command: ["./server", "--config=/app/config/local-simple-bpp.yaml"]
+    depends_on: [redis, sandbox-bpp]
+    restart: unless-stopped
+
+  # Stands in for your buyer app: records every callback.
+  inbox:
+    <<: *host
+    image: python:3-alpine
+    command: ["python", "-u", "/app/inbox.py"]
+    ports: ["127.0.0.1:3001:3001"]
+    volumes:
+      - ./app/inbox.py:/app/inbox.py:ro
+      - ./.generated/inbox:/data
+    restart: unless-stopped
+
+  # Stands in for a seller app: answers with prepared responses.
+  sandbox-bpp:
+    container_name: sandbox-bpp
+    image: ionregistry/beckn-sandbox-2.0:latest
+    platform: linux/amd64
+    environment:
+      NODE_ENV: production
+      PORT: "3002"
+    restart: unless-stopped
+
+  logs:
+    image: amir20/dozzle:latest
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      DOZZLE_FILTER: "label=com.docker.compose.project=ion-quickstart"

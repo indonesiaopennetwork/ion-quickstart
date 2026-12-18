@@ -1,0 +1,17 @@
+routingRules:
+  - version: "2.0.0"
+    targetType: "url"
+    target:
+      url: "{{BUYER_APP_URL}}"
+    endpoints:
+      - on_discover
+      - on_select
+      - on_init
+      - on_confirm
+      - on_status
+      - on_track
+      - on_update
+      - on_cancel
+      - on_rate
+      - on_support
+      - on_reconcile

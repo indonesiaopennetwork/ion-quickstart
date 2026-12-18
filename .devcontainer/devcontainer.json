@@ -1,0 +1,16 @@
+{
+  "name": "ION Quickstart",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.12-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "forwardPorts": [8081, 8082, 8080, 9000],
+  "portsAttributes": {
+    "8081": { "label": "Buyer adapter (ONIX BAP)", "onAutoForward": "silent" },
+    "8082": { "label": "Seller adapter (ONIX BPP)", "onAutoForward": "silent" },
+    "8080": { "label": "Logs viewer", "onAutoForward": "notify" },
+    "9000": { "label": "Adapter proxy", "onAutoForward": "silent" }
+  },
+  "postAttachCommand": "./ion help",
+  "postStartCommand": "chmod +x ion && ./ion start"
+}
